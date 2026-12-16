@@ -340,16 +340,21 @@ write_service() {
   MEM_SVC_KB="$(effective_memory_kb)"
   SVC_GO_ENV_SD=""
   SVC_GO_ENV_RC=""
-  if [ "${MEM_SVC_KB}" -gt 0 ] && [ "${MEM_SVC_KB}" -le "${LOW_MEM_THRESHOLD_KB}" ]; then
+  if [ "${MEM_SVC_KB}" -gt 0 ] && [ "${MEM_SVC_KB}" -le 262144 ]; then
     if [ "${MEM_SVC_KB}" -le 81920 ]; then
+      GO_GOGC="25"
       GO_MEM_LIMIT="32MiB"
+    elif [ "${MEM_SVC_KB}" -le "${LOW_MEM_THRESHOLD_KB}" ]; then
+      GO_GOGC="25"
+      GO_MEM_LIMIT="44MiB"
     else
-      GO_MEM_LIMIT="64MiB"
+      GO_GOGC="50"
+      GO_MEM_LIMIT="112MiB"
     fi
-    SVC_GO_ENV_SD="Environment=GOGC=25
+    SVC_GO_ENV_SD="Environment=GOGC=${GO_GOGC}
 Environment=GOMEMLIMIT=${GO_MEM_LIMIT}
 "
-    SVC_GO_ENV_RC="export GOGC=\"25\"
+    SVC_GO_ENV_RC="export GOGC=\"${GO_GOGC}\"
 export GOMEMLIMIT=\"${GO_MEM_LIMIT}\"
 "
   fi
@@ -400,7 +405,10 @@ name="xray"
 description="Xray VVR Multi-Protocol Service (VLESS Vision/XHTTP REALITY, Hysteria 2 & Shadowsocks)"
 command="${XRAY_BIN}"
 command_args="run -config ${CONFIG_FILE}"
-command_background="yes"
+supervisor="supervise-daemon"
+respawn_delay=3
+respawn_max=10
+respawn_period=300
 pidfile="/run/xray.pid"
 output_log="${LOG_FILE}"
 error_log="${ERR_LOG_FILE}"
@@ -498,6 +506,26 @@ ensure_low_mem_swap() {
     return 1
   fi
   ok "已启用临时 Swap：${LOW_MEM_SWAP_FILE}"
+  return 0
+}
+
+apply_low_mem_sysctl() {
+  is_low_mem_host || return 0
+  [ -w /proc/sys/net/ipv4/tcp_wmem ] || return 0
+  if [ -d /etc/sysctl.d ]; then
+    cat > /etc/sysctl.d/99-vvr-lowmem.conf <<'SYSCTL'
+net.core.rmem_max = 2097152
+net.core.wmem_max = 2097152
+net.ipv4.tcp_rmem = 4096 65536 2097152
+net.ipv4.tcp_wmem = 4096 65536 2097152
+SYSCTL
+  fi
+  if command -v sysctl >/dev/null 2>&1; then
+    sysctl -w net.core.rmem_max=2097152 >/dev/null 2>&1 || true
+    sysctl -w net.core.wmem_max=2097152 >/dev/null 2>&1 || true
+    sysctl -w "net.ipv4.tcp_rmem=4096 65536 2097152" >/dev/null 2>&1 || true
+    sysctl -w "net.ipv4.tcp_wmem=4096 65536 2097152" >/dev/null 2>&1 || true
+  fi
   return 0
 }
 
@@ -1684,9 +1712,15 @@ write_config() {
 
   STATS_API_BLOCK=""
   API_RULE=""
+  LOW_MEM_LEVEL0_POLICY=""
+  if is_low_mem_host; then
+    LOW_MEM_LEVEL0_POLICY='"bufferSize": 32'
+  fi
   if [ "${TRAFFIC_ENABLED:-0}" = "1" ]; then
+    LEVEL0_POLICY='"statsUserUplink": true, "statsUserDownlink": true'
+    [ -z "${LOW_MEM_LEVEL0_POLICY}" ] || LEVEL0_POLICY="${LEVEL0_POLICY}, ${LOW_MEM_LEVEL0_POLICY}"
     STATS_API_BLOCK="  \"stats\": {},
-  \"policy\": {\"system\": {\"statsInboundUplink\": true, \"statsInboundDownlink\": true}, \"levels\": {\"0\": {\"statsUserUplink\": true, \"statsUserDownlink\": true}}},
+  \"policy\": {\"system\": {\"statsInboundUplink\": true, \"statsInboundDownlink\": true}, \"levels\": {\"0\": {${LEVEL0_POLICY}}}},
   \"api\": {\"tag\": \"api\", \"services\": [\"StatsService\"]},
 "
     INBOUND_JSON="${INBOUND_JSON},
@@ -1699,6 +1733,9 @@ write_config() {
       \"streamSettings\": {\"sockopt\": {\"acceptProxyProtocol\": false}}
     }"
     API_RULE="      {\"type\": \"field\", \"inboundTag\": [\"api\"], \"outboundTag\": \"api\"},
+"
+  elif [ -n "${LOW_MEM_LEVEL0_POLICY}" ]; then
+    STATS_API_BLOCK="  \"policy\": {\"levels\": {\"0\": {${LOW_MEM_LEVEL0_POLICY}}}},
 "
   fi
 
@@ -6820,6 +6857,7 @@ safe_update() {
   trap 'exit 129' HUP
 
   ensure_low_mem_swap || true
+  apply_low_mem_sysctl || true
   install_deps
   prepare_tmp
   if service_is_running; then EXISTING_SERVICE_WAS_RUNNING="1"; fi
@@ -6855,6 +6893,7 @@ full_install() {
 
   info "检测到系统：$(os_label)"
   ensure_low_mem_swap || true
+  apply_low_mem_sysctl || true
   install_deps
   detect_arch
   prepare_tmp

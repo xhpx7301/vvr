@@ -642,12 +642,71 @@ SERVICE_FILE="./xray.init"
 effective_memory_kb() { echo 65536; }
 ulimit() { echo 65535; }
 write_service
+echo "---64M---"
+cat "${SERVICE_FILE}"
+
+effective_memory_kb() { echo 131072; }
+write_service
+echo "---128M---"
+cat "${SERVICE_FILE}"
+
+effective_memory_kb() { echo 262144; }
+write_service
+echo "---256M---"
 cat "${SERVICE_FILE}"
 """
         output, _ = self.run_universal(body)
-        self.assertIn('rc_ulimit="-n 65535"', output)
-        self.assertIn('export GOGC="25"', output)
-        self.assertIn('export GOMEMLIMIT="32MiB"', output)
+        s64 = output.split("---64M---\n", 1)[1].split("\n---128M---", 1)[0]
+        s128 = output.split("---128M---\n", 1)[1].split("\n---256M---", 1)[0]
+        s256 = output.split("---256M---\n", 1)[1]
+
+        self.assertIn('rc_ulimit="-n 65535"', s64)
+        self.assertIn('supervisor="supervise-daemon"', s64)
+        self.assertNotIn('command_background="yes"', s64)
+        self.assertIn('export GOGC="25"', s64)
+        self.assertIn('export GOMEMLIMIT="32MiB"', s64)
+
+        self.assertIn('export GOGC="25"', s128)
+        self.assertIn('export GOMEMLIMIT="44MiB"', s128)
+
+        self.assertIn('export GOGC="50"', s256)
+        self.assertIn('export GOMEMLIMIT="112MiB"', s256)
+
+    def test_write_config_low_mem_sets_policy_buffer_size(self):
+        body = """
+CONFIG_DIR="./etc-xray"
+CONFIG_FILE="${CONFIG_DIR}/config.json"
+CLIENTS_FILE="${CONFIG_DIR}/vvr-clients.db"
+ROUTES_FILE="${CONFIG_DIR}/vvr-routing.rules"
+mkdir -p "${CONFIG_DIR}"
+printf 'ipv4|11111111-1111-1111-1111-111111111111|alice\\n' > "${CLIENTS_FILE}"
+: > "${ROUTES_FILE}"
+IPV4_PORT="443"; IPV6_PORT=""
+SNI="www.sony.com"; REALITY_DEST="www.sony.com:443"
+PRIVATE_KEY="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+PUBLIC_KEY="BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+SHORT_ID="0123456789abcdef"
+BASE_OUTBOUND_MODE="ipv4"; HAPPY_EYEBALLS_DELAY_MS="100"; BLOCK_PRIVATE_IP="1"
+effective_memory_kb() { echo 131072; }
+
+TRAFFIC_ENABLED="0"
+write_config
+echo "---OFF---"
+cat "${CONFIG_FILE}"
+
+TRAFFIC_ENABLED="1"
+XRAY_API_PORT="10085"
+write_config
+echo "---ON---"
+cat "${CONFIG_FILE}"
+"""
+        output, _ = self.run_universal(body)
+        cfg_off = json.loads(output.split("---OFF---\n", 1)[1].split("\n---ON---", 1)[0])
+        cfg_on = json.loads(output.split("---ON---\n", 1)[1])
+
+        self.assertEqual(cfg_off["policy"], {"levels": {"0": {"bufferSize": 32}}})
+        self.assertEqual(cfg_on["policy"]["levels"]["0"]["bufferSize"], 32)
+        self.assertTrue(cfg_on["policy"]["levels"]["0"]["statsUserUplink"])
 
 
 if __name__ == "__main__":
